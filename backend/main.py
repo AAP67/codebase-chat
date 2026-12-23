@@ -27,6 +27,10 @@ ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY")
 
 claude = anthropic.Anthropic(api_key=ANTHROPIC_API_KEY)
 
+CLAUDE_MODEL = "claude-sonnet-5-6"
+# Thinking counts toward this limit, so it needs more room than the visible answer
+MAX_TOKENS = 20000
+
 GITHUB_API = "https://api.github.com"
 
 SKIP_EXTENSIONS = {
@@ -87,14 +91,14 @@ def github_callback(code: str = Query(...)):
 
 async def get_repo_tree(token: str, owner: str, repo: str):
     async with httpx.AsyncClient() as client:
-        for branch in ["main", "master"]:
-            resp = await client.get(
-                f"{GITHUB_API}/repos/{owner}/{repo}/git/trees/{branch}",
-                params={"recursive": "1"},
-                headers={"Authorization": f"Bearer {token}"},
-            )
-            if resp.status_code == 200:
-                return resp.json().get("tree", [])
+        # HEAD is the repo's default branch, whatever it is called
+        resp = await client.get(
+            f"{GITHUB_API}/repos/{owner}/{repo}/git/trees/HEAD",
+            params={"recursive": "1"},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        if resp.status_code == 200:
+            return resp.json().get("tree", [])
         raise HTTPException(status_code=404, detail="Could not fetch repo tree")
 
 
@@ -169,25 +173,39 @@ async def chat_with_codebase(req: ChatRequest):
         context_parts.append(f"--- {path} ---\n{content}\n")
     context = "\n".join(context_parts)
 
-    message = claude.messages.create(
-        model="claude-sonnet-4-20250514",
-        max_tokens=4096,
-        system=(
-            "You are a senior software engineer analyzing a codebase. "
-            "Answer the user's question based on the code provided. "
-            "Be specific — reference file names, functions, and logic. "
-            "If unsure, say so."
-        ),
-        messages=[
-            {
-                "role": "user",
-                "content": f"Codebase for {req.repo}:\n\n{context}\n\n---\n\nQuestion: {req.question}",
-            }
-        ],
-    )
+    try:
+        message = claude.messages.create(
+            model=CLAUDE_MODEL,
+            max_tokens=MAX_TOKENS,
+            system=(
+                "You are a senior software engineer analyzing a codebase. "
+                "Answer the user's question based on the code provided. "
+                "Be specific — reference file names, functions, and logic. "
+                "If unsure, say so."
+            ),
+            messages=[
+                {
+                    "role": "user",
+                    "content": f"Codebase for {req.repo}:\n\n{context}\n\n---\n\nQuestion: {req.question}",
+                }
+            ],
+        )
+    except anthropic.APIError as e:
+        print(f"Claude request failed: {e}")
+        raise HTTPException(status_code=502, detail="The AI request failed. Please try again.")
+
+    if message.stop_reason == "refusal":
+        raise HTTPException(status_code=422, detail="The model declined this question. Try rewording it.")
+
+    # Skip thinking blocks, which come before the answer
+    answer = "".join(block.text for block in message.content if block.type == "text").strip()
+    if not answer:
+        raise HTTPException(status_code=502, detail="The model returned an empty reply. Please try again.")
+    if message.stop_reason == "max_tokens":
+        answer += "\n\n(This answer hit the length limit, so the end may be missing.)"
 
     return {
-        "answer": message.content[0].text,
+        "answer": answer,
         "files_loaded": len(codebase),
         "repo": req.repo,
     }

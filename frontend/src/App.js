@@ -36,9 +36,16 @@ function App() {
     if (token) {
       setLoadingRepos(true);
       fetch(`${API_URL}/repos?token=${token}`)
-        .then((r) => r.json())
+        .then((r) => {
+          if (r.status === 401) {
+            // The saved GitHub login expired or was revoked
+            setToken("");
+            localStorage.removeItem("gh_token");
+          }
+          return r.json();
+        })
         .then((data) => {
-          setRepos(data);
+          setRepos(Array.isArray(data) ? data : []);
           setLoadingRepos(false);
         })
         .catch(() => setLoadingRepos(false));
@@ -83,6 +90,11 @@ function App() {
         body: JSON.stringify({ token, repo: selectedRepo, question: input }),
       });
       const data = await resp.json();
+      if (!resp.ok) {
+        const reason = typeof data.detail === "string" ? data.detail : "Could not get a response.";
+        setMessages((prev) => [...prev, { role: "assistant", text: `Error: ${reason}` }]);
+        return;
+      }
       setMessages((prev) => [
         ...prev,
         { role: "assistant", text: data.answer, filesLoaded: data.files_loaded },
